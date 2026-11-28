@@ -22,12 +22,13 @@ object TtmlParser {
         var begin: Long? = null
         var end: Long? = null
         var agent: String? = null
+        var key: String? = null
         var words = mutableListOf<LyricWord>()
         var bgWords = mutableListOf<LyricWord>()
         val plain = StringBuilder()
 
-        fun reset(begin: Long?, end: Long?, agent: String?) {
-            this.begin = begin; this.end = end; this.agent = agent
+        fun reset(begin: Long?, end: Long?, agent: String?, key: String?) {
+            this.begin = begin; this.end = end; this.agent = agent; this.key = key
             spans.clear(); words = mutableListOf(); bgWords = mutableListOf(); plain.setLength(0)
         }
 
@@ -49,17 +50,19 @@ object TtmlParser {
             }
         }
 
-        fun finish(out: MutableList<LyricLine>) {
+        fun finish(out: MutableList<LyricLine>, keys: MutableList<String?>) {
             val mainText = if (words.isNotEmpty()) words.joinToString("") { it.text }.trim() else plain.toString().trim()
             if (mainText.isNotEmpty()) {
                 val start = begin ?: words.firstOrNull()?.startMs ?: 0L
                 val wordsEnd = words.lastOrNull()?.endMs
                 val e = maxOf(end ?: wordsEnd ?: start, wordsEnd ?: 0L)
                 out += LyricLine(start, e, mainText, words.toList(), false, agent)
+                keys += key
             }
             if (bgWords.isNotEmpty()) {
                 val text = bgWords.joinToString("") { it.text }.trim()
                 out += LyricLine(bgWords.first().startMs, bgWords.last().endMs, text, bgWords.toList(), true, agent)
+                keys += key
             }
         }
     }
@@ -68,8 +71,22 @@ object TtmlParser {
         val parser = Xml.newPullParser()
         parser.setInput(StringReader(xml))
         val out = mutableListOf<LyricLine>()
+        val keys = mutableListOf<String?>()
         val b = Builder()
         var inP = false
+
+        // Romanisasi bawaan TTML Apple Music:
+        //  <transliteration xml:lang="ja-Latn"><text for="L1"><span>ko</span>...</text></transliteration>
+        // `for` merujuk ke itunes:key pada <p>. Diambil dari blok transliterasi Latin pertama.
+        val romanMain = HashMap<String, String>()
+        val romanBg = HashMap<String, String>()
+        var inTranslit = false
+        var translitAccepted = false
+        var inText = false
+        var curFor: String? = null
+        val tMain = StringBuilder()
+        val tBg = StringBuilder()
+        val tSpans = ArrayDeque<Boolean>()
 
         var ev = parser.eventType
         while (ev != XmlPullParser.END_DOCUMENT) {
@@ -77,23 +94,64 @@ object TtmlParser {
                 XmlPullParser.START_TAG -> when (local(parser.name)) {
                     "p" -> {
                         inP = true
-                        b.reset(time(attr(parser, "begin")), time(attr(parser, "end")), attr(parser, "agent"))
+                        b.reset(time(attr(parser, "begin")), time(attr(parser, "end")), attr(parser, "agent"), attr(parser, "key"))
                     }
                     "span" -> if (inP) {
                         b.spans.addLast(
                             Span(time(attr(parser, "begin")), time(attr(parser, "end")), attr(parser, "role") == "x-bg"),
                         )
+                    } else if (inText) {
+                        tSpans.addLast(attr(parser, "role") == "x-bg")
+                    }
+                    "transliteration" -> {
+                        inTranslit = true
+                        val lang = attr(parser, "lang").orEmpty()
+                        translitAccepted = romanMain.isEmpty() && lang.contains("latn", ignoreCase = true)
+                    }
+                    "text" -> if (inTranslit && translitAccepted) {
+                        curFor = attr(parser, "for")
+                        inText = true
+                        tMain.setLength(0); tBg.setLength(0); tSpans.clear()
                     }
                 }
-                XmlPullParser.TEXT -> if (inP) b.onText(parser.text)
+                XmlPullParser.TEXT -> if (inP) {
+                    b.onText(parser.text)
+                } else if (inText) {
+                    if (tSpans.any { it }) tBg.append(parser.text) else tMain.append(parser.text)
+                }
                 XmlPullParser.END_TAG -> when (local(parser.name)) {
-                    "span" -> if (inP && b.spans.isNotEmpty()) b.spans.removeLast()
-                    "p" -> if (inP) { b.finish(out); inP = false }
+                    "span" -> if (inP && b.spans.isNotEmpty()) {
+                        b.spans.removeLast()
+                    } else if (inText && tSpans.isNotEmpty()) {
+                        tSpans.removeLast()
+                    }
+                    "p" -> if (inP) { b.finish(out, keys); inP = false }
+                    "text" -> if (inText) {
+                        val k = curFor
+                        if (k != null) {
+                            val m = collapse(tMain.toString())
+                            val g = collapse(tBg.toString())
+                            if (m.isNotEmpty()) romanMain[k] = m
+                            if (g.isNotEmpty()) romanBg[k] = g
+                        }
+                        inText = false
+                        curFor = null
+                    }
+                    "transliteration" -> { inTranslit = false; translitAccepted = false }
                 }
             }
             ev = parser.next()
         }
         if (out.isEmpty()) return null
+
+        // Tempelkan romanisasi ke baris (sebelum diurutkan, karena `keys` sejajar dengan `out`).
+        if (romanMain.isNotEmpty() || romanBg.isNotEmpty()) {
+            for (i in out.indices) {
+                val k = keys.getOrNull(i) ?: continue
+                val r = (if (out[i].isBackground) romanBg[k] else romanMain[k]) ?: continue
+                if (!r.equals(out[i].text, ignoreCase = true)) out[i] = out[i].copy(roman = r)
+            }
+        }
 
         val sorted = out.sortedBy { it.startMs }
         val fixed = sorted.mapIndexed { i, l ->
@@ -102,6 +160,10 @@ object TtmlParser {
         val sync = if (fixed.any { it.words.size > 1 }) SyncLevel.WORD else SyncLevel.LINE
         return Lyrics(fixed, sync, source)
     }
+
+    private val spaces = Regex("\\s+")
+
+    private fun collapse(s: String) = s.replace(spaces, " ").trim()
 
     private fun local(name: String) = name.substringAfter(':')
 

@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.Blyric" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A1226</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <!-- Tanpa lapisan scrim di navigasi 3 tombol -->
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+    </style>
+</resources>

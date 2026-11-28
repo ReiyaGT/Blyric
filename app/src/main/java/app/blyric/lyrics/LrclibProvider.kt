@@ -8,6 +8,7 @@ import org.json.JSONObject
 
 /** Cadangan: LRCLIB (https://lrclib.net) — API terbuka, lirik sinkron per baris (LRC). */
 class LrclibProvider : LyricsProvider {
+    override val id = "lrclib"
     override val name = "LRCLIB"
 
     override suspend fun fetch(track: TrackInfo): Lyrics? = withContext(Dispatchers.IO) {

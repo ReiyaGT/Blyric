@@ -5,40 +5,36 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.blyric.lyrics.Lyrics
 import app.blyric.lyrics.LyricsRepository
+import app.blyric.lyrics.Romanizer
+import app.blyric.lyrics.Scripts
+import app.blyric.lyrics.SourcedLyrics
+import app.blyric.lyrics.SyncLevel
+import app.blyric.lyrics.TrackInfo
+import app.blyric.media.AlbumArt
 import app.blyric.media.NowPlaying
 import app.blyric.media.NowPlayingTracker
 import app.blyric.ui.AlbumPalette
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import app.blyric.ui.Palette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 sealed interface LyricsUi {
     data object Idle : LyricsUi
     data object Loading : LyricsUi
     data object NotFound : LyricsUi
-    data class Ready(val lyrics: Lyrics) : LyricsUi
 
-    /** Sumber yang dipilih lewat tombol ganti sumber tidak punya lirik untuk lagu ini. */
-    data class Missing(val source: String) : LyricsUi
+    /** [sources] terurut sesuai prioritas; [index] = sumber yang sedang ditampilkan. */
+    data class Ready(val sources: List<SourcedLyrics>, val index: Int) : LyricsUi {
+        val current: SourcedLyrics get() = sources[index]
+        val lyrics: Lyrics get() = current.lyrics
+    }
 }
-
-/**
- * Status kontrol ganti sumber. [selected] null = belum ada sumber aktif (kontrol disembunyikan);
- * [switching] true selama lirik dari sumber tujuan sedang diambil.
- */
-data class SourceUi(val sources: List<String>, val selected: String?, val switching: Boolean)
 
 class LyricsViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = LyricsRepository(app)
@@ -48,81 +44,141 @@ class LyricsViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow<LyricsUi>(LyricsUi.Idle)
     val ui: StateFlow<LyricsUi> = _ui.asStateFlow()
 
-    private val _source = MutableStateFlow(SourceUi(repo.sources, null, false))
-    val source: StateFlow<SourceUi> = _source.asStateFlow()
+    private val _palette = MutableStateFlow(AlbumPalette.Default)
 
-    // Hasil per sumber untuk lagu yang sedang diputar (hanya di memori). Nilai null = sudah dicoba, tidak ada lirik.
-    private val perSource = HashMap<String, Lyrics?>()
-    private var switchJob: Job? = null
+    /** Warna gradasi latar, diturunkan dari sampul album lagu yang sedang diputar. */
+    val palette: StateFlow<Palette> = _palette.asStateFlow()
 
-    /**
-     * Warna latar dari sampul album. Saat sampul hilang (mis. sesaat ketika lagu berganti) kembali ke tema bawaan
-     * dengan jeda singkat, supaya perpindahan antar-lagu tidak berkedip lewat warna bawaan.
-     */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val palette: StateFlow<AlbumPalette> = NowPlayingTracker.state
-        .map { it?.artwork }
-        .distinctUntilChanged()
-        .transformLatest { bitmap ->
-            if (bitmap == null) {
-                delay(800)
-                emit(AlbumPalette.Fallback)
-            } else {
-                emit(withContext(Dispatchers.Default) { AlbumPalette.from(bitmap) })
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, AlbumPalette.Fallback)
+    // Status lagu yang sedang ditangani (semua diakses dari thread utama).
+    private var currentTrack: TrackInfo? = null
+    private var sources: List<SourcedLyrics> = emptyList()
+    private var userPick: String? = null
+    private var streamDone = false
+    private val romanTried = HashSet<String>()
+    private val romanized = HashMap<String, Lyrics>() // providerId -> lirik yang sudah diromanisasi
 
     init {
+        // Lirik: muat ulang hanya saat lagu berganti (bukan tiap update posisi).
         viewModelScope.launch {
-            // Muat ulang lirik hanya saat lagu berganti (bukan tiap update posisi).
             NowPlayingTracker.state
                 .map { np -> np?.track?.let { it.title to it.artist } }
                 .distinctUntilChanged()
                 .collectLatest { key ->
-                    switchJob?.cancel()
-                    perSource.clear()
-                    _source.value = SourceUi(repo.sources, null, false)
-
                     val track = NowPlayingTracker.state.value?.track
+                    currentTrack = track
+                    sources = emptyList()
+                    userPick = null
+                    streamDone = false
+                    romanTried.clear()
+                    romanized.clear()
                     if (key == null || track == null) {
                         _ui.value = LyricsUi.Idle
                         return@collectLatest
                     }
                     _ui.value = LyricsUi.Loading
-                    val lyrics = repo.load(track)
-                    if (lyrics != null) {
-                        perSource[lyrics.source] = lyrics
-                        _source.value = SourceUi(repo.sources, lyrics.source, false)
-                        _ui.value = LyricsUi.Ready(lyrics)
-                    } else {
+                    repo.stream(track).collect { list -> onSources(list) }
+                    streamDone = true
+                    if (sources.isEmpty()) {
                         _ui.value = LyricsUi.NotFound
+                    } else {
+                        repo.save(track, sources)
                     }
                 }
         }
+
+        // Warna latar: ikuti sampul album.
+        viewModelScope.launch {
+            NowPlayingTracker.state
+                .map { np -> np?.let { "${it.track.title}|${it.track.artist}|${artKey(it)}" } }
+                .distinctUntilChanged()
+                .collectLatest { key ->
+                    val np = NowPlayingTracker.state.value
+                    if (key == null || np == null) {
+                        _palette.value = AlbumPalette.Default
+                        return@collectLatest
+                    }
+                    val p = try {
+                        AlbumArt.palette(app, np)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                    _palette.value = p ?: AlbumPalette.Default
+                }
+        }
+
+        // Romanisasi dinyalakan di Pengaturan -> proses sumber yang sedang tampil.
+        viewModelScope.launch {
+            Prefs.romanize.collect { ensureRomanized() }
+        }
     }
 
-    /** Pindah ke sumber sebelumnya (delta = -1) atau berikutnya (+1), berputar di ujung daftar. */
-    fun switchSource(delta: Int) {
-        val sources = repo.sources
-        val current = _source.value.selected ?: return
-        val track = NowPlayingTracker.state.value?.track ?: return
-        if (sources.size < 2) return
+    private fun artKey(np: NowPlaying): String? =
+        np.artUri ?: np.artBitmap?.let { "bmp${it.generationId}" }
 
-        val from = sources.indexOf(current).coerceAtLeast(0)
-        val target = sources[(from + delta).mod(sources.size)]
+    /** Pindah ke sumber berikutnya (+1) atau sebelumnya (-1), melingkar. */
+    fun cycleSource(delta: Int) {
+        val ready = _ui.value as? LyricsUi.Ready ?: return
+        val n = ready.sources.size
+        if (n < 2) return
+        val next = ((ready.index + delta) % n + n) % n
+        userPick = ready.sources[next].providerId
+        _ui.value = ready.copy(index = next)
+        ensureRomanized()
+    }
 
-        switchJob?.cancel()
-        switchJob = viewModelScope.launch {
-            // Lirik lama tetap tampil (diredupkan oleh UI) selama sumber baru diambil, jadi layout tidak melompat.
-            _source.value = SourceUi(sources, target, true)
-            val lyrics = if (perSource.containsKey(target)) {
-                perSource[target]
-            } else {
-                repo.loadFrom(track, target).also { perSource[target] = it }
+    private fun onSources(incoming: List<SourcedLyrics>) {
+        // Pertahankan romanisasi yang sudah selesai (stream mengirim ulang versi tanpa romanisasi).
+        val list = incoming.map { s -> romanized[s.providerId]?.let { s.copy(lyrics = it) } ?: s }
+        sources = list
+        val picked = userPick?.let { id -> list.indexOfFirst { it.providerId == id } }?.takeIf { it >= 0 }
+        _ui.value = LyricsUi.Ready(list, picked ?: bestIndex(list))
+        ensureRomanized()
+    }
+
+    /** Otomatis: sinkron per kata > per baris > tanpa sinkron; seri -> sumber berprioritas lebih tinggi. */
+    private fun bestIndex(list: List<SourcedLyrics>): Int {
+        fun rank(s: SyncLevel) = when (s) {
+            SyncLevel.WORD -> 2
+            SyncLevel.LINE -> 1
+            SyncLevel.UNSYNCED -> 0
+        }
+        var best = 0
+        for (i in 1 until list.size) {
+            if (rank(list[i].lyrics.sync) > rank(list[best].lyrics.sync)) best = i
+        }
+        return best
+    }
+
+    private fun ensureRomanized() {
+        if (!Prefs.romanize.value) return
+        val track = currentTrack ?: return
+        val ready = _ui.value as? LyricsUi.Ready ?: return
+        val src = ready.current
+        if (src.lyrics.lines.none { it.roman == null && Scripts.needsRomanization(it.text) }) return
+        if (!romanTried.add("${track.artist}|${track.title}|${src.providerId}")) return
+
+        viewModelScope.launch {
+            val updated = try {
+                Romanizer.annotate(src.lyrics)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@launch
             }
-            _source.value = SourceUi(sources, target, false)
-            _ui.value = if (lyrics != null) LyricsUi.Ready(lyrics) else LyricsUi.Missing(target)
+            if (currentTrack != track) return@launch // lagu sudah berganti
+            romanized[src.providerId] = updated
+            val i = sources.indexOfFirst { it.providerId == src.providerId }
+            if (i < 0) return@launch
+            val newSources = sources.toMutableList()
+            newSources[i] = newSources[i].copy(lyrics = updated)
+            sources = newSources
+
+            val shownId = (_ui.value as? LyricsUi.Ready)?.current?.providerId ?: src.providerId
+            val idx = newSources.indexOfFirst { it.providerId == shownId }.coerceAtLeast(0)
+            _ui.value = LyricsUi.Ready(newSources, idx)
+            if (streamDone) repo.save(track, newSources)
         }
     }
 }
