@@ -21,11 +21,14 @@ internal object Scripts {
         return false
     }
 
-    fun hasHangul(text: String): Boolean {
+    fun isHan(cp: Int): Boolean = script(cp) == Character.UnicodeScript.HAN
+
+    /** True bila ada kana atau kanji/Han (huruf yang butuh pembacaan khusus bahasa Jepang). */
+    fun hasJapanese(text: String): Boolean {
         var i = 0
         while (i < text.length) {
             val cp = text.codePointAt(i)
-            if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.HANGUL) return true
+            if (isKana(cp) || isHan(cp)) return true
             i += Character.charCount(cp)
         }
         return false

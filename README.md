@@ -15,9 +15,15 @@ dan vokal latar yang muncul-hilang / tampil bersamaan dengan baris utama.
 3. Parser TTML/LRC → model `LyricLine` / `LyricWord`. Posisi lagu dihitung per frame dari snapshot `PlaybackState`, bukan polling.
 4. Compose merender lirik: sorot per kata, auto-scroll, tap baris untuk seek, offset ±100 ms.
 5. Tombol ⏮ ⏯ ⏭ mengendalikan app musik lewat `MediaController`. Di landscape, panel kontrol ada di kiri dan baris aktif selalu di tengah.
-6. Romanisasi (huruf Latin) untuk lirik non-Latin memakai ICU bawaan Android (`android.icu`), tanpa menambah ukuran APK.
-   Batasan: pada lirik Jepang hanya kana yang diromanisasi (kanji dibiarkan); Hangul memakai skema ICU, bukan Revised Romanization.
-7. Pengaturan: *Jaga layar tetap menyala* (saat lagu diputar) dan *Romanisasi lirik*, keduanya bisa dimatikan.
+6. Romanisasi (huruf Latin) untuk lirik non-Latin. Lirik Jepang (hiragana, katakana, **dan kanji**) dibaca oleh Kuromoji (kamus IPADIC)
+   sesuai konteks kalimat, lalu diubah ke romaji (partikel は/へ/を → wa/e/o). Aksara lain (Kiril, Hangul, Arab, Thai, Han/pinyin, dll.)
+   memakai ICU bawaan Android (`android.icu`).
+   Batasan: kamus Kuromoji menambah ±10 MB pada APK; kanji di luar kamus (nama/ateji langka) dibiarkan apa adanya;
+   Hangul memakai skema ICU, bukan Revised Romanization.
+7. Tampilan: latar gradient mengikuti warna sampul album (diekstrak dari artwork sesi media; tema bawaan bila tidak ada), system bar
+   transparan sehingga navigation bar menyatu dengan latar, tombol `‹ SUMBER ›` untuk berganti sumber lirik (Better Lyrics / LRCLIB),
+   dan lirik di portrait memudar halus (fade + blur ringan di Android 12+) sebelum kontrol playback.
+8. Pengaturan: *Jaga layar tetap menyala* (saat lagu diputar) dan *Romanisasi lirik*, keduanya bisa dimatikan.
 
 ## Build lokal
 
@@ -65,27 +71,3 @@ Update harus ditandatangani keystore yang sama agar bisa menimpa versi terpasang
 - Lirik & format: [Better Lyrics](https://github.com/better-lyrics/better-lyrics) (GPL-3.0) dan [LRCLIB](https://lrclib.net).
 - Proyek ini dilisensikan **GPL-3.0**. Tambahkan file `LICENSE` lewat GitHub (*Add file → Create new file → LICENSE → pilih GPL-3.0*).
 - Hak cipta lirik dimiliki pemiliknya; Blyric hanya menampilkan lirik dari provider dan menyimpan cache lokal di perangkat pengguna.
-
-## Sumber lirik
-
-Semua sumber ditanya paralel; hasilnya bisa diganti dengan tombol `‹` `›` di bawah kontrol lagu.
-Otomatis dipilih yang sinkron per kata, lalu per baris, lalu teks biasa.
-
-| Sumber | Sinkron | Catatan |
-|---|---|---|
-| Better Lyrics | kata | TTML Apple Music; romanisasi bawaan bila ada |
-| Unison | kata/baris/teks | lirik komunitas Better Lyrics |
-| LRCLIB | baris | API terbuka |
-| QQ Music | baris | API web tidak resmi |
-| KuGou | kata (KRC) / baris | API tidak resmi; KRC didekripsi lokal |
-| NetEase | kata (YRC) / baris | API tidak resmi; memakai `romalrc` bila ada |
-| BiniLyrics | kata | katalog TTML komunitas |
-| YouTube Music | teks biasa | API internal, paling mudah berubah |
-
-API tidak resmi (QQ, KuGou, NetEase, YouTube Music) bisa berubah atau memblokir kapan saja; kegagalan satu
-sumber tidak memengaruhi yang lain.
-
-## Romanisasi
-
-Urutan: (1) romanisasi bawaan sumber (TTML `transliteration`, `romalrc`), (2) endpoint `/translate` Unison
-(membaca kanji dengan benar), (3) ICU offline (kana, Hangul, pinyin, Kiril, dll.). Hasil disimpan di cache.

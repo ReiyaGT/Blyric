@@ -3,70 +3,44 @@ package app.blyric.lyrics
 import android.content.Context
 import app.blyric.BuildConfig
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
-/**
- * Menanyakan SEMUA sumber lirik secara paralel. Urutan di daftar ini = prioritas (dan urutan saat
- * berpindah sumber dengan tombol < >).
- */
+/** Urutan provider = prioritas. Better Lyrics dulu (sinkron per kata), LRCLIB sebagai cadangan. */
 class LyricsRepository(context: Context) {
     private val cache = LyricsCache(File(context.cacheDir, "lyrics"))
-
     private val providers: List<LyricsProvider> = listOf(
         BetterLyricsProvider(BuildConfig.LYRICS_API_BASE),
-        UnisonProvider(),
         LrclibProvider(),
-        QQMusicProvider(),
-        KuGouProvider(),
-        NetEaseProvider(),
-        BiniLyricsProvider(),
-        YouTubeMusicProvider(),
     )
-    private val order: Map<String, Int> = providers.mapIndexed { i, p -> p.id to i }.toMap()
 
-    /**
-     * Mengalirkan daftar sumber yang ditemukan, bertambah seiring tiap sumber selesai (selalu terurut
-     * sesuai prioritas). Selesai setelah semua sumber menjawab atau kena timeout.
-     */
-    fun stream(track: TrackInfo): Flow<List<SourcedLyrics>> = channelFlow {
-        val cached = cache.get(track)
-        if (cached != null) {
-            send(cached)
-            return@channelFlow
-        }
+    /** Nama sumber lirik sesuai urutan provider; dipakai UI untuk berpindah sumber. */
+    val sources: List<String> = providers.map { it.name }
+
+    suspend fun load(track: TrackInfo): Lyrics? {
+        cache.get(track)?.let { return it }
 
         val title = TrackNormalizer.title(track.title)
         val artists = TrackNormalizer.artistCandidates(track.artist)
-        val found = mutableListOf<SourcedLyrics>()
-        val lock = Mutex()
-
-        coroutineScope {
-            for (p in providers) {
-                launch {
-                    val result = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) { fetchWithArtists(p, track, title, artists) }
-                    if (result != null) {
-                        lock.withLock {
-                            found.add(SourcedLyrics(p.id, p.name, result))
-                            found.sortBy { order[it.providerId] ?: Int.MAX_VALUE }
-                            send(found.toList())
-                        }
-                    }
-                }
+        for (provider in providers) {
+            val result = fetchFrom(provider, track, title, artists)
+            if (result != null) {
+                cache.put(track, result)
+                return result
             }
         }
+        return null
     }
 
-    /** Simpan daftar sumber (termasuk romanisasi) ke cache. */
-    fun save(track: TrackInfo, items: List<SourcedLyrics>) = cache.put(track, items)
+    /**
+     * Ambil lirik dari satu sumber tertentu (untuk tombol ganti sumber). Tidak menyentuh cache supaya
+     * pilihan default untuk lagu ini tidak berubah; hasilnya disimpan sementara oleh pemanggil.
+     */
+    suspend fun loadFrom(track: TrackInfo, source: String): Lyrics? {
+        val provider = providers.firstOrNull { it.name == source } ?: return null
+        return fetchFrom(provider, track, TrackNormalizer.title(track.title), TrackNormalizer.artistCandidates(track.artist))
+    }
 
-    private suspend fun fetchWithArtists(
+    private suspend fun fetchFrom(
         provider: LyricsProvider,
         track: TrackInfo,
         title: String,
@@ -83,9 +57,5 @@ class LyricsRepository(context: Context) {
             if (result != null && result.lines.isNotEmpty()) return result
         }
         return null
-    }
-
-    private companion object {
-        const val PROVIDER_TIMEOUT_MS = 12_000L
     }
 }

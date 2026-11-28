@@ -32,11 +32,6 @@ enum class SyncLevel { WORD, LINE, UNSYNCED }
 data class Lyrics(val lines: List<LyricLine>, val sync: SyncLevel, val source: String)
 
 interface LyricsProvider {
-    /** ID stabil (dipakai untuk cache & pilihan sumber). */
-    val id: String
     val name: String
     suspend fun fetch(track: TrackInfo): Lyrics?
 }
-
-/** Hasil dari satu sumber lirik. */
-data class SourcedLyrics(val providerId: String, val providerName: String, val lyrics: Lyrics)

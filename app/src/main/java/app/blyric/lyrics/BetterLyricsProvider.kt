@@ -15,7 +15,6 @@ import org.json.JSONObject
  * Kalau format aslinya ternyata beda, cukup ubah [extractPayload].
  */
 class BetterLyricsProvider(private val baseUrl: String) : LyricsProvider {
-    override val id = "betterlyrics"
     override val name = "Better Lyrics"
 
     override suspend fun fetch(track: TrackInfo): Lyrics? = withContext(Dispatchers.IO) {
